@@ -25,8 +25,7 @@ main()
 # ===== TEST APPLICATION RUN FUNCTION =====
 run()
 {
-    selectEnvironment "$RUN_ENVIRONMENT"
-    selectTestSecurityEnvironment "$RUN_SECURITY_ENVIRONMENT"
+    selectTestEnvironment "$RUN_ENVIRONMENT"
     getCredentials
 
     # Show configuration
@@ -50,13 +49,12 @@ run()
     fi
 
     # Set environment variables and run
-    echo -e "${YELLOW}Run test application with: USERNAME=$USERNAME PASSWORD={***} SERVICE=$AUTH_SERVICE_TEST VERIFY_SSL_CERTS=$VERIFY_SSL_CERTS ENVIRONMENT=$ENVIRONMENT SECURITY_ENVIRONMENT=$SECURITY_ENVIRONMENT ${PORT:+PORT=$PORT }python3 test.py${RESET}"
+    echo -e "${YELLOW}Run test application with: USERNAME=$USERNAME PASSWORD={***} SERVICE=$AUTH_SERVICE_TEST VERIFY_SSL_CERTS=$VERIFY_SSL_CERTS ENVIRONMENT=$ENVIRONMENT ${PORT:+PORT=$PORT }python3 test.py${RESET}"
     USERNAME=$USERNAME \
     PASSWORD=$PASSWORD \
     SERVICE=$AUTH_SERVICE_TEST \
     VERIFY_SSL_CERTS=$VERIFY_SSL_CERTS \
     ENVIRONMENT=$ENVIRONMENT \
-    SECURITY_ENVIRONMENT=$SECURITY_ENVIRONMENT \
     ROOT_CA_PATH=$WINDFIRE_DEFAULT_TRUSTSTORE_DIR/$WINDFIRE_ROOT_CA_CERTIFICATE \
     python3 test.py
 }
@@ -128,12 +126,12 @@ startSecurityServer()
     waitHealthy "Windfire Security server" "$url" "$WINDFIRE_SECURITY_HOME/server/logs/windfire-security.log"
 }
 
-# Starts the Windfire Calendar server when the selected Calendar environment is local (dev/test)
+# Starts the Windfire Calendar server when the selected environment is local (dev)
 startCalendarServer()
 {
     local appDir=$WINDFIRE_CALENDAR_HOME/app
     local serverPort port url
-    if [[ "$ENVIRONMENT" != "dev" && "$ENVIRONMENT" != "test" ]]; then
+    if [[ "$ENVIRONMENT" != "dev" ]]; then
         echo -e "${CYAN}Windfire Calendar server is remote ($ENVIRONMENT), not starting it${RESET}"
         return 0
     fi
@@ -150,7 +148,8 @@ startCalendarServer()
         return 0
     fi
     echo -e "${YELLOW}Starting Windfire Calendar server in background on port $serverPort${RESET}"
-    (cd "$appDir" && ./start-apicalendar-background.sh "$ENVIRONMENT_SELECTION" --SECURITY_ENV "$SECURITY_ENVIRONMENT") || return 1
+    # The app scripts still number 1=dev, 2=test, 3=prod: pass dev explicitly
+    (cd "$appDir" && ./start-apicalendar-background.sh 1 --SECURITY_ENV dev) || return 1
     STARTED_CALENDAR=true
     waitHealthy "Windfire Calendar server" "$url" "$appDir/logs/windfire-calendar.log"
 }
@@ -178,37 +177,35 @@ cleanup()
     exit $rc
 }
 
-# ===== WINDFIRE SECURITY ENVIRONMENT SELECTION FUNCTION =====
-# Empty answer selects Production; host/port are resolved by test.py from ../app/.env
-selectTestSecurityEnvironment()
+# ===== ENVIRONMENT SELECTION FUNCTION =====
+# The Windfire Security server follows the environment, and so does the Keycloak realm:
+# dev -> local Windfire Security (WINDFIRE_SECURITY_DEV_HOST/PORT in ../app/.env), realm windfire-dev
+# prod -> raspberry01 (WINDFIRE_SECURITY_PROD_HOST/PORT in ../app/.env), realm windfire
+selectTestEnvironment()
 {
     local option=$1
     while true; do
         if [[ -z "$option" ]]; then
-            echo -e "${BLU}Select Windfire Security environment : ${RESET}"
-            echo -e "${BLU}1. Development${RESET}"
-            echo -e "${BLU}2. Test${RESET}"
-            echo -e "${BLU}3. Production [default]${RESET}"
+            echo -e "${BLU}Select environment : ${RESET}"
+            echo -e "${BLU}1. Development (realm windfire-dev)${RESET}"
+            echo -e "${BLU}2. Production (realm windfire)${RESET}"
             read option
-            if [[ -z "$option" ]]; then
-                option=3
-            fi
         fi
         case $option in
-            1)  SECURITY_ENVIRONMENT=dev
-                break
-                ;;
-            2)  SECURITY_ENVIRONMENT=test
-                break
-                ;;
-            3)  SECURITY_ENVIRONMENT=prod
-                break
-                ;;
-            *)  echo -e "${RED}No valid Windfire Security environment option selected: $option${RESET}"
-                option=
-                ;;
+            1|dev)  ENVIRONMENT=dev
+                    KEYCLOAK_REALM=windfire-dev
+                    break
+                    ;;
+            2|prod) ENVIRONMENT=prod
+                    KEYCLOAK_REALM=windfire
+                    break
+                    ;;
+            *)      echo -e "${RED}No valid environment option selected: $option${RESET}"
+                    option=
+                    ;;
         esac
     done
+    SECURITY_ENVIRONMENT=$ENVIRONMENT
 }
 
 # ===== ARGUMENT PARSING FUNCTION =====
@@ -221,24 +218,12 @@ parse_args() {
                 ;;
             -e|--env)
                 case $2 in
-                    1|2|3)
+                    1|2)
                         RUN_ENVIRONMENT="$2"
                         shift 2
                         ;;
                     *)
-                        echo -e "${RED}Error: --env requires one of 1|2|3${RESET}"
-                        exit 1
-                        ;;
-                esac
-                ;;
-            -s|--security-env)
-                case $2 in
-                    1|2|3)
-                        RUN_SECURITY_ENVIRONMENT="$2"
-                        shift 2
-                        ;;
-                    *)
-                        echo -e "${RED}Error: --security-env requires one of 1|2|3${RESET}"
+                        echo -e "${RED}Error: --env requires one of 1|2${RESET}"
                         exit 1
                         ;;
                 esac
@@ -259,8 +244,8 @@ parse_args() {
 # ===== CONFIGURATION DISPLAY FUNCTION =====
 display_config() {
     echo -e "${BOLD}${GREEN}Configuration Summary:${RESET}"
-    echo -e "  Windfire Calendar environment:  ${YELLOW}$ENVIRONMENT${RESET}"
-    echo -e "  Windfire Security environment:  ${YELLOW}$SECURITY_ENVIRONMENT${RESET}"
+    echo -e "  Environment:                    ${YELLOW}$ENVIRONMENT${RESET}"
+    echo -e "  Keycloak realm:                 ${YELLOW}$KEYCLOAK_REALM${RESET}"
     echo -e "  Port:                           ${YELLOW}${PORT:-8443 (default)}${RESET}"
     echo
 }
@@ -280,7 +265,7 @@ print_help() {
     echo -e "    1. Create a Python Virtual Environment, if does not exist"
     echo -e "    2. Activate the Python Virtual Environment"
     echo -e "    3. Install Python prerequisites, if not already installed"
-    echo -e "    4. Ask for the Windfire Calendar and Windfire Security environments and credentials (unless given as options)"
+    echo -e "    4. Ask for the environment (unless given as option) and credentials"
     echo -e "    5. Start local Windfire Security / Windfire Calendar servers in background, if needed"
     echo -e "    6. Run the Windfire Calendar test application"
     echo -e "    7. Stop the servers started in step 5"
@@ -292,15 +277,13 @@ print_help() {
     echo -e "    -p, --port PORT            Specify port on which Windfire Calendar server runs (1-65535)"
     echo -e "                               Default: 8443"
     echo
-    echo -e "    -e, --env 1|2|3            Windfire Calendar environment: 1=Development, 2=Test, 3=Production"
-    echo -e "                               1/2 -> https://localhost:<PORT>, 3 -> https://raspberry02:<PORT>"
-    echo -e "                               Prompted if omitted"
-    echo
-    echo -e "    -s, --security-env 1|2|3   Windfire Security environment used to authenticate:"
-    echo -e "                               1=Development, 2=Test, 3=Production"
-    echo -e "                               1/2 -> WINDFIRE_SECURITY_DEV/TEST_HOST:PORT in ../app/.env (localhost:8444)"
-    echo -e "                               3   -> https://raspberry01:8444"
-    echo -e "                               Prompted if omitted, empty answer selects Production"
+    echo -e "    -e, --env 1|2              Environment: 1=Development, 2=Production. Prompted if omitted"
+    echo -e "                               1 -> Calendar https://localhost:<PORT>"
+    echo -e "                                    Security WINDFIRE_SECURITY_DEV_HOST:PORT in ../app/.env (localhost:8444)"
+    echo -e "                                    Keycloak realm windfire-dev"
+    echo -e "                               2 -> Calendar https://raspberry02:<PORT>"
+    echo -e "                                    Security https://raspberry01:8444"
+    echo -e "                                    Keycloak realm windfire"
     echo
     echo -e "    -h, --help                 Display this help message and exit"
     echo
@@ -311,32 +294,34 @@ print_help() {
     echo -e "    # Run tests of Windfire Calendar service running on custom port"
     echo -e "    ./run-test.sh -p 9000"
     echo
-    echo -e "    # Run tests against the Test environment without prompting for it"
+    echo -e "    # Test the local servers (realm windfire-dev) without prompting for the environment"
+    echo -e "    ./run-test.sh -e 1"
+    echo
+    echo -e "    # Test production (realm windfire) without prompting for the environment"
     echo -e "    ./run-test.sh -e 2"
-    echo
-    echo -e "    # Test the local server, authenticating against the production Windfire Security server"
-    echo -e "    ./run-test.sh -e 1 -s 3"
-    echo
-    echo -e "    # Test production without any environment prompt"
-    echo -e "    ./run-test.sh -e 3 -s 3"
     echo
     echo -e "${BOLD}STARTUP STEPS:${RESET}"
     echo -e "    1. Create a Python Virtual Environment, if does not exist"
     echo -e "    2. Activate the Python Virtual Environment"
     echo -e "    3. Install Python prerequisites, if not already installed"
-    echo -e "    4. Ask for the Windfire Calendar and Windfire Security environments and credentials (unless given as options)"
+    echo -e "    4. Ask for the environment (unless given as option) and credentials"
     echo -e "    5. Start local Windfire Security / Windfire Calendar servers in background, if needed"
     echo -e "    6. Run the Windfire Calendar test application"
     echo -e "    7. Stop the servers started in step 5"
     echo
     echo -e "${BOLD}LOCAL SERVERS:${RESET}"
-    echo -e "    • Security env 1/2 with a localhost host in ../app/.env: the Windfire Security server is started"
+    echo -e "    • Env 1 with a localhost WINDFIRE_SECURITY_DEV_HOST in ../app/.env: the Windfire Security server is started"
     echo -e "      from ../../windfire-security/server (log: server/logs/windfire-security.log)"
-    echo -e "    • Calendar env 1/2: the Windfire Calendar server is started from ../app (log: app/logs/windfire-calendar.log)"
+    echo -e "    • Env 1: the Windfire Calendar server is started from ../app (log: app/logs/windfire-calendar.log)"
     echo -e "    • A server already answering on its port is reused and left running"
     echo -e "    • Only servers started by this script are stopped, also on failure or Ctrl-C"
     echo -e "    • With -p different from API_PORT_SECURE in ../app/.env the Calendar server is not started"
     echo -e "    • Production servers (raspberry01/raspberry02) are never started"
+    echo
+    echo -e "${BOLD}KEYCLOAK REALM:${RESET}"
+    echo -e "    • The realm is set by the Windfire Security server, which maps the service to a realm in its service_config.json"
+    echo -e "    • Env 1 needs the local windfire-security server/config/service_config.json to map the service to windfire-dev"
+    echo -e "    • The authentication test checks the token issuer and fails if the realm does not match the environment"
     echo
     echo -e "${BOLD}TROUBLESHOOTING:${RESET}"
     echo -e "    • Permission denied: Run 'chmod +x run-test.sh'"
