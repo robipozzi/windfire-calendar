@@ -3,6 +3,7 @@ import sys
 import argparse
 import traceback
 import requests # pyright: ignore[reportMissingModuleSource]
+import jwt # pyright: ignore[reportMissingModuleSource]
 from colorama import Fore, Style, init # pyright: ignore[reportMissingModuleSource]
 from datetime import date
 
@@ -12,23 +13,26 @@ colorama_init = init(autoreset=True)
 # ======================== START - CONFIGURATION =======================
 # ======================================================================
 DEFAULT_CALENDAR_PORT = "8443"
-ENVIRONMENT_ALIASES = {"1": "dev", "2": "test", "3": "prod", "dev": "dev", "test": "test", "prod": "prod"}
-ENVIRONMENT_NAMES = {"dev": "Development", "test": "Test", "prod": "Production"}
+ENVIRONMENT_ALIASES = {"1": "dev", "2": "prod", "dev": "dev", "prod": "prod"}
+ENVIRONMENT_NAMES = {"dev": "Development", "prod": "Production"}
 
 # Windfire Calendar server host per environment (port comes from PORT, default 8443)
 CALENDAR_ENVIRONMENTS = {
     "dev": "localhost",
-    "test": "localhost",
     "prod": "raspberry02",
 }
 
 # Windfire Security server per environment: defaults, overridden by WINDFIRE_SECURITY_<ENV>_HOST/PORT in app/.env
 SECURITY_ENVIRONMENTS = {
     "dev": ("localhost", "8444"),
-    "test": ("localhost", "8444"),
     "prod": ("raspberry01", "8444"),
 }
-DEFAULT_SECURITY_ENVIRONMENT = "prod"
+# Keycloak realm that issues the tokens in each environment. The client does not choose it: each Windfire Security
+# server maps the service to a realm in its service_config.json, so the suite checks the realm in the token issuer
+SECURITY_REALMS = {
+    "dev": "windfire-dev",
+    "prod": "windfire",
+}
 APP_ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", ".env")
 
 REQUEST_TIMEOUT = 30
@@ -50,6 +54,8 @@ event_title = os.getenv("EVENT_TITLE", "Palestra")
 # Resolved at startup by configure()
 httpsCalendarServerUrl = None
 authClient = None
+environment = None
+expectedRealm = None
 token = None
 
 
@@ -80,7 +86,7 @@ def prompt_environment(title, default=None):
     """Ask for an environment until a valid answer is given; an empty answer selects default (if any)"""
     while True:
         print(Style.BRIGHT + Fore.BLUE + f"Select {title} environment :")
-        for number, name in (("1", "dev"), ("2", "test"), ("3", "prod")):
+        for number, name in (("1", "dev"), ("2", "prod")):
             suffix = " [default]" if name == default else ""
             print(Style.BRIGHT + Fore.BLUE + f"{number}. {ENVIRONMENT_NAMES[name]}{suffix}")
         try:
@@ -104,19 +110,18 @@ def resolve_environment(cli_value, env_var, title, default=None):
         if value:
             environment = normalize_environment(value)
             if environment is None:
-                print(Style.BRIGHT + Fore.LIGHTRED_EX + f"Invalid {title} environment '{value}' from {source}, expected 1|2|3|dev|test|prod")
+                print(Style.BRIGHT + Fore.LIGHTRED_EX + f"Invalid {title} environment '{value}' from {source}, expected 1|2|dev|prod")
                 sys.exit(2)
             return environment
     return prompt_environment(title, default)
 
 
 def configure(args):
-    """Resolve Calendar and Security servers, then initialize authClient pointing at the chosen Security server"""
-    global httpsCalendarServerUrl, authClient
+    """Resolve the environment, then the Calendar and Security servers, and initialize authClient pointing at that Security server"""
+    global httpsCalendarServerUrl, authClient, environment, expectedRealm
 
-    calendarEnvironment = resolve_environment(args.env, "ENVIRONMENT", "Windfire Calendar")
-    securityEnvironment = resolve_environment(args.security_env, "SECURITY_ENVIRONMENT", "Windfire Security",
-                                              default=DEFAULT_SECURITY_ENVIRONMENT)
+    environment = resolve_environment(args.env, "ENVIRONMENT", "Windfire Calendar")
+    expectedRealm = SECURITY_REALMS[environment]
 
     calendarServerPort = DEFAULT_CALENDAR_PORT
     port_env = os.getenv("PORT")
@@ -126,11 +131,11 @@ def configure(args):
         except ValueError:
             print(Style.BRIGHT + Fore.YELLOW + f"Invalid PORT value '{port_env}', using default port {calendarServerPort}")
     httpsCalendarServerUrl = os.getenv("HTTPS_CALENDAR_SERVER_URL",
-                                       f"https://{CALENDAR_ENVIRONMENTS[calendarEnvironment]}:{calendarServerPort}")
+                                       f"https://{CALENDAR_ENVIRONMENTS[environment]}:{calendarServerPort}")
 
-    securityHost, securityPort = SECURITY_ENVIRONMENTS[securityEnvironment]
+    securityHost, securityPort = SECURITY_ENVIRONMENTS[environment]
     envFile = read_env_file(APP_ENV_FILE)
-    prefix = securityEnvironment.upper()
+    prefix = environment.upper()
     securityHost = envFile.get(f"WINDFIRE_SECURITY_{prefix}_HOST") or securityHost
     securityPort = envFile.get(f"WINDFIRE_SECURITY_{prefix}_PORT") or securityPort
     # authClient reads these in __init__, so they must be set before importing it
@@ -140,8 +145,10 @@ def configure(args):
     authClient = client
 
     print(Style.BRIGHT + Fore.CYAN + "Configuration:")
-    print(Style.BRIGHT + f"  Windfire Calendar environment : {ENVIRONMENT_NAMES[calendarEnvironment]} --> {httpsCalendarServerUrl}")
-    print(Style.BRIGHT + f"  Windfire Security environment : {ENVIRONMENT_NAMES[securityEnvironment]} --> {authClient.url_base}")
+    print(Style.BRIGHT + f"  Environment                   : {ENVIRONMENT_NAMES[environment]}")
+    print(Style.BRIGHT + f"  Windfire Calendar server      : {httpsCalendarServerUrl}")
+    print(Style.BRIGHT + f"  Windfire Security server      : {authClient.url_base}")
+    print(Style.BRIGHT + f"  Keycloak realm                : {expectedRealm}")
     if verify_ssl:
         print(Style.BRIGHT + f"  SSL certificates              : verified with {ca_bundle_path}")
     else:
@@ -316,6 +323,26 @@ def test_authenticate():
     assert username and password and service, "USERNAME, PASSWORD and SERVICE must be set"
     token = authClient.authenticate(username, password, service)
     assert token, f"no token returned by {authClient.url_base} for user '{username}' and service '{service}'"
+    check_token_realm(token)
+
+
+def check_token_realm(access_token):
+    """The token must come from the realm of the selected environment (windfire-dev for dev, windfire for prod)"""
+    global token
+    # Only the issuer is read here: the signature is checked by Windfire Security when the server verifies the token
+    try:
+        issuer = jwt.decode(access_token, options={"verify_signature": False}).get("iss", "")
+    except jwt.PyJWTError as e:
+        token = None
+        raise AssertionError(f"the token returned by {authClient.url_base} is not a readable JWT: {e}")
+    if not issuer.rstrip("/").endswith(f"/realms/{expectedRealm}"):
+        # Without a token from the right realm the protected tests are skipped
+        token = None
+        hint = ""
+        if environment == "dev":
+            hint = (f": map service '{service}' to realm '{expectedRealm}' in server/config/service_config.json "
+                    f"of the local windfire-security server")
+        raise AssertionError(f"token issued by '{issuer}', expected realm '{expectedRealm}'{hint}")
 
 
 @test_case("authenticate with a wrong password", group="Security", requires_auth=True)
@@ -474,8 +501,7 @@ def test_wrong_method():
 
 def main():
     parser = argparse.ArgumentParser(description="Windfire Calendar API test suite")
-    parser.add_argument("--env", help="Windfire Calendar environment: 1|2|3 (dev|test|prod)")
-    parser.add_argument("--security-env", help="Windfire Security environment: 1|2|3 (dev|test|prod), default prod")
+    parser.add_argument("--env", help="environment: 1|2 (dev|prod); dev authenticates against realm windfire-dev, prod against windfire")
     parser.add_argument("--only", help="run only the tests whose group or name contains this text")
     args = parser.parse_args()
 
