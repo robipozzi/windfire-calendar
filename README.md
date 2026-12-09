@@ -201,28 +201,26 @@ The API does not rate-limit requests itself: rate limiting of token verification
 The [test/](test/) folder contains a test suite that checks every endpoint of the server over HTTPS.
 ```bash
 cd test
-./run-test.sh [-p PORT] [-e 1|2|3] [-s 1|2|3]
+./run-test.sh [-p PORT] [-e 1|2]
 ```
 With no options, the script creates the `windfire-calendar-test` virtual environment, then asks for:
-* the **Windfire Calendar** environment (the server under test), unless passed with `-e`/`--env`
-* the **Windfire Security** environment (the server that issues the access token), unless passed with `-s`/`--security-env`. An empty answer selects Production
+* the environment, unless passed with `-e`/`--env`. It sets the Windfire Calendar server under test, the Windfire Security server that issues the access token, and the Keycloak realm
 * username (default `windfire`), password and authentication service (default `windfire-calendar-srv`)
 
-| Option | Windfire Calendar (`-e`) | Windfire Security (`-s`) |
-|---|---|---|
-| 1 Development | `https://localhost:<PORT>` | `WINDFIRE_SECURITY_DEV_HOST:WINDFIRE_SECURITY_DEV_PORT` from [app/.env](app/.env) (`https://localhost:8444`) |
-| 2 Test | `https://localhost:<PORT>` | `WINDFIRE_SECURITY_TEST_HOST:WINDFIRE_SECURITY_TEST_PORT` from [app/.env](app/.env) (`https://localhost:8444`) |
-| 3 Production | `https://raspberry02:<PORT>` | `https://raspberry01:8444` (**default**) |
+| `-e` | Windfire Calendar | Windfire Security | Keycloak realm |
+|---|---|---|---|
+| 1 Development | `https://localhost:<PORT>` | `WINDFIRE_SECURITY_DEV_HOST:WINDFIRE_SECURITY_DEV_PORT` from [app/.env](app/.env) (`https://localhost:8444`) | `windfire-dev` |
+| 2 Production | `https://raspberry02:<PORT>` | `https://raspberry01:8444` | `windfire` |
 
-The two choices are independent, so you can for example test a local server that authenticates against production: `./run-test.sh -e 1 -s 3`.
+The client does not choose the realm: each Windfire Security server maps the service to a realm in its `server/config/service_config.json`. For Development, the local windfire-security server must map `windfire-calendar-srv` to `windfire-dev`, with that realm's client secret (see *Development realm for local login* in the windfire-security README). The authentication test reads the token issuer and fails if the realm does not match the environment.
 
 For local environments, the script starts the servers it needs in background before the tests and stops them when the tests finish (also when they fail or you press Ctrl-C):
-* **Windfire Security** (`-s 1|2`, when `WINDFIRE_SECURITY_<ENV>_HOST` in [app/.env](app/.env) is `localhost`): started with `start-auth-server-background.sh -p <WINDFIRE_SECURITY_<ENV>_PORT>` from the windfire-security repository, expected in `../windfire-security` next to this one (see `WINDFIRE_SECURITY_HOME` in [common.sh](common.sh)). Its output goes to `windfire-security/server/logs/windfire-security.log`. The server still needs Keycloak reachable at the `KEYCLOAK_SERVER_URL` set in its `.env`
-* **Windfire Calendar** (`-e 1|2`): started with [start-apicalendar-background.sh](app/start-apicalendar-background.sh), passing the selected environments, so the server authenticates against the same Windfire Security server as the tests. Its output goes to `app/logs/windfire-calendar.log`
+* **Windfire Security** (`-e 1`, when `WINDFIRE_SECURITY_DEV_HOST` in [app/.env](app/.env) is `localhost`): started with `start-auth-server-background.sh -p <WINDFIRE_SECURITY_DEV_PORT>` from the windfire-security repository, expected in `../windfire-security` next to this one (see `WINDFIRE_SECURITY_HOME` in [common.sh](common.sh)). Its output goes to `windfire-security/server/logs/windfire-security.log`. The server still needs Keycloak reachable at the `KEYCLOAK_SERVER_URL` set in its `.env`
+* **Windfire Calendar** (`-e 1`): started with [start-apicalendar-background.sh](app/start-apicalendar-background.sh) in the Development environment, with Development as Windfire Security environment, so the server authenticates against the same Windfire Security server as the tests. Its output goes to `app/logs/windfire-calendar.log`
 
 The script waits up to 120 seconds for each server's `/v1/monitor/health` endpoint to answer; if it doesn't, it prints the end of the server log and exits with `1`. A server that already answers on its port is reused and left running: only the servers the script started are stopped. If `-p` differs from `API_PORT_SECURE` in `app/.env`, the Windfire Calendar server is not started and must already be running on that port. Production servers (`raspberry01`, `raspberry02`) are never started or stopped.
 
-[test.py](test/test.py) can also be run directly inside the virtual environment. It picks each environment from its command-line argument (`--env`, `--security-env`), then from the `ENVIRONMENT` / `SECURITY_ENVIRONMENT` variables (`1|2|3` or `dev|test|prod`), and prompts only if neither is set. `--only <text>` runs just the tests whose group or name contains that text (e.g. `--only count/range`).
+[test.py](test/test.py) can also be run directly inside the virtual environment. It picks the environment from its command-line argument (`--env`), then from the `ENVIRONMENT` variable (`1|2` or `dev|prod`), and prompts only if neither is set. `--only <text>` runs just the tests whose group or name contains that text (e.g. `--only count/range`).
 
 Other environment variables:
 * `PORT`: Windfire Calendar port (default `8443`, matching `API_PORT_SECURE` in the `.env` template; `-p` sets it)
@@ -232,7 +230,7 @@ Other environment variables:
 
 The suite covers:
 * **Monitor**: health and the API docs. The suite detects whether the docs are enabled from `/openapi.json`: if enabled (`ENABLE_API_DOCS=true`, local `.env`), it checks the `/` → `/docs` redirect and that the OpenAPI document lists all 5 endpoints; if disabled (production), it checks that `/`, `/docs`, `/redoc` and `/openapi.json` return `404`
-* **Security**: login with valid credentials (this token is used by the rest of the suite), and a wrong password returning no token
+* **Security**: login with valid credentials and a token issued by the environment's realm (`windfire-dev` or `windfire`; this token is used by the rest of the suite), and a wrong password returning no token
 * **Authorization**: every protected endpoint rejects a request with no Bearer header (401/403) or with a fake token (401)
 * **Security headers**: HSTS, `X-Content-Type-Options` and `X-Frame-Options` on protected responses
 * **count/year, count/today, count/range**: response schema and date ranges, plus the 400/422 errors for missing or invalid parameters
